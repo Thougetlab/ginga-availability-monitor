@@ -12,18 +12,23 @@ and enforces TWO preventive controls:
    - TRANSIENT_RECOVERED (exit 0): Pass 1 failed on 1 or >=2 non-AS47583 ASNs, Pass 2 recovered.
    - PARTIAL_SINGLE_ISP_PERSISTENT (exit 3): 1 non-AS47583 BR ASN failed BOTH passes.
    - CONFIRMED_GENERAL_OUTAGE (exit 2): >=2 distinct non-AS47583 BR ASNs failed BOTH passes.
+   - OUTAGE_UNCONFIRMED_QUOTA_REDUCED (exit 4): Pass 1 detected failure(s), Pass 2 was skipped
+     to protect free quota (>=95%) — NEVER silently dropped as TRANSIENT_RECOVERED!
 
-2. Free-tier FinOps quota telemetry (Globalping /v1/limits — R$ 0,00 ceiling):
-   - < 70%  -> OK
-   - >= 70% -> QUOTA_WARN_70  (preventive attention alert)
-   - >= 85% -> QUOTA_ALERT_85 (preventive warning alert)
-   - >= 95% -> QUOTA_CRITICAL_95 (critical — skips extra Pass 2 to protect free quota)
+2. Coverage-preserving Free-tier FinOps quota guard (Globalping /v1/limits — R$ 0,00):
+   - < 70%  -> OK (FULL_14_PROBES = 28 tests/run)
+   - >= 70% -> QUOTA_WARN_70 (FULL_14_PROBES + preventive warning Issue)
+   - >= 85% -> QUOTA_ALERT_85 (FULL_14_PROBES + preventive alert Issue)
+   - >= 95% -> QUOTA_CRITICAL_95: switches to ESSENTIAL_REDUCED_4_PROBES_NO_PASS2
+               (4 BR probes/target = 8 tests/run instead of 28) so essential monitoring
+               for gingaai.bio & supabase_prod NEVER stops silently, while flagging
+               `coverage_reduced = true` prominently in summary & Issues!
 
 Flags:
-  --self-test          Run 9 offline deterministic tests (6 outage + 3 quota) and exit 0.
-  --output <path>      Save sanitized JSON snapshot (including quota telemetry).
+  --self-test          Run 11 offline deterministic tests and exit 0.
+  --output <path>      Save sanitized JSON snapshot.
   --summary-md <path>  Save Markdown summary table (for GITHUB_STEP_SUMMARY / Issues).
-  --quota-flag <path>  Save quota alert level string (OK / QUOTA_WARN_70 / QUOTA_ALERT_85 / QUOTA_CRITICAL_95).
+  --quota-flag <path>  Save quota alert level string.
   --confirm-delay <s>  Seconds between Pass 1 and Pass 2 (default 60).
   --test-alert         Emit controlled [TESTE DE ALERTA] report without probing.
 """
@@ -42,9 +47,10 @@ from typing import Any
 
 GLOBALPING_API = "https://api.globalping.io/v1/measurements"
 GLOBALPING_LIMITS_API = "https://api.globalping.io/v1/limits"
-USER_AGENT = "Ginga-Cloud-Availability-Monitor/2.1 (read-only)"
+USER_AGENT = "Ginga-Cloud-Availability-Monitor/2.2 (read-only)"
 KNOWN_BLACKHOLE_ASN = 47583
 DEFAULT_PROBE_LIMIT = 14
+ESSENTIAL_PROBE_LIMIT = 4
 HIGH_LATENCY_THRESHOLD_MS = 1500.0
 
 TARGETS: list[dict[str, Any]] = [
@@ -62,10 +68,6 @@ TARGETS: list[dict[str, Any]] = [
         "expected_statuses": [401],
         "ignore_known_asn": None,
     },
-]
-
-BR_PROBE_LOCATIONS = [
-    {"country": "BR", "limit": DEFAULT_PROBE_LIMIT},
 ]
 
 
@@ -130,11 +132,27 @@ def fetch_globalping_quota() -> dict[str, Any]:
         return evaluate_quota(None, None, None)
 
 
-def run_globalping_http_measurement(target: dict[str, Any], max_wait_s: int = 45) -> dict[str, Any]:
+def select_probe_plan(quota_level: str) -> tuple[int, bool, str]:
+    """
+    Preserves essential monitoring when free quota >= 95%:
+      - Normal (<95%): 14 BR probes/target, Pass 2 enabled.
+      - Critical (>=95%): 4 BR probes/target (essential core), Pass 2 skipped,
+                          explicitly flagged coverage_reduced = True.
+    """
+    if quota_level == "QUOTA_CRITICAL_95":
+        return ESSENTIAL_PROBE_LIMIT, True, "ESSENTIAL_REDUCED_4_PROBES_NO_PASS2"
+    return DEFAULT_PROBE_LIMIT, False, "FULL_14_PROBES"
+
+
+def run_globalping_http_measurement(
+    target: dict[str, Any],
+    probe_limit: int = DEFAULT_PROBE_LIMIT,
+    max_wait_s: int = 45,
+) -> dict[str, Any]:
     payload = {
         "type": "http",
         "target": target["hostname"],
-        "locations": BR_PROBE_LOCATIONS,
+        "locations": [{"country": "BR", "limit": probe_limit}],
         "measurementOptions": {
             "protocol": "HTTPS",
             "request": {"method": "GET", "path": target["path"]},
@@ -274,18 +292,24 @@ def evaluate_pass(target_summaries: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def needs_confirmation_pass(pass1: dict[str, Any], quota_level: str = "OK") -> bool:
-    # Protect free quota: never trigger an extra confirmation pass if >= 95% consumed
     if quota_level == "QUOTA_CRITICAL_95":
         return False
     return pass1["level"] in ("PARTIAL_CANDIDATE", "GENERAL_CANDIDATE")
 
 
-def decide_final_verdict(pass1: dict[str, Any], pass2: dict[str, Any] | None) -> tuple[str, int]:
+def decide_final_verdict(
+    pass1: dict[str, Any],
+    pass2: dict[str, Any] | None,
+    pass2_skipped_for_quota: bool = False,
+) -> tuple[str, int]:
     l1 = pass1["level"]
     if l1 in ("GREEN", "KNOWN_BASELINE_AS47583_ONLY"):
         return l1, 0
 
     if pass2 is None:
+        if pass2_skipped_for_quota:
+            # Never hide a potential outage when quota protection skipped Pass 2!
+            return "OUTAGE_UNCONFIRMED_QUOTA_REDUCED", 4
         return "TRANSIENT_RECOVERED", 0
 
     l2 = pass2["level"]
@@ -305,6 +329,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "TRANSIENT_RECOVERED": "🟡 TRANSIENT_RECOVERED (Recuperou em +60s)",
         "PARTIAL_SINGLE_ISP_PERSISTENT": "🟠 INDISPONIBILIDADE PARCIAL PERSISTENTE (1 operadora BR)",
         "CONFIRMED_GENERAL_OUTAGE": "🔴 INDISPONIBILIDADE GERAL CONFIRMADA (>=2 operadoras BR)",
+        "OUTAGE_UNCONFIRMED_QUOTA_REDUCED": "🟠⚠️ FALHA NÃO CONFIRMADA — REDUÇÃO DE COBERTURA (COTA >=95%)",
         "TEST_ALERT": "🧪 TESTE DE ALERTA (Não é incidente real)",
     }.get(verdict, verdict)
 
@@ -313,7 +338,16 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         "",
         f"- **Data/Hora (UTC):** `{checked}`",
         f"- **Veredito:** `{verdict}` (exit `{report['exit_code']}`)",
+        f"- **Modo de cobertura:** `{report.get('coverage_mode', 'FULL_14_PROBES')}`",
     ]
+
+    if report.get("coverage_reduced"):
+        lines.extend([
+            "",
+            "> ⚠️ **REDUÇÃO DE COBERTURA ATIVA:** cota gratuita Globalping atingiu **>=95%**. "
+            "O monitoramento essencial (`gingaai.bio` e `supabase_prod`) foi **preservado** em modo reduzido "
+            "(`4` sondas BR por alvo, sem Passagem 2 extra) para manter visibilidade com custo **`R$ 0,00`**.",
+        ])
 
     quota = report.get("quota") or {}
     if quota.get("limit"):
@@ -321,7 +355,7 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
             "OK": "🟢",
             "QUOTA_WARN_70": "🟡 ATENÇÃO (≥70%)",
             "QUOTA_ALERT_85": "🟠 ALERTA (≥85%)",
-            "QUOTA_CRITICAL_95": "🔴 CRÍTICO (≥95% — Pass 2 pausado)",
+            "QUOTA_CRITICAL_95": "🔴 CRÍTICO (≥95% — modo essencial reduzido)",
         }.get(quota.get("alert_level", ""), quota.get("alert_level", ""))
         lines.append(
             f"- **Cota Gratuita Globalping (`R$ 0,00`):** {q_badge} `{quota['used']}/{quota['limit']}` "
@@ -383,10 +417,11 @@ def post_optional_webhook(report: dict[str, Any]) -> str:
     prefix = {
         "PARTIAL_SINGLE_ISP_PERSISTENT": "[GINGA-AVAILABILITY][PARCIAL]",
         "CONFIRMED_GENERAL_OUTAGE": "[GINGA-AVAILABILITY][GERAL]",
+        "OUTAGE_UNCONFIRMED_QUOTA_REDUCED": "[GINGA-AVAILABILITY][COBERTURA-REDUZIDA]",
         "TEST_ALERT": "[GINGA-AVAILABILITY][TESTE]",
     }.get(verdict, "[GINGA-AVAILABILITY]")
 
-    parts = [f"{prefix} {verdict}", f"UTC: {report['checked_at_utc']}"]
+    parts = [f"{prefix} {verdict}", f"UTC: {report['checked_at_utc']}", f"Mode: {report.get('coverage_mode')}"]
     quota = report.get("quota") or {}
     if quota.get("alert_level") in ("QUOTA_WARN_70", "QUOTA_ALERT_85", "QUOTA_CRITICAL_95"):
         parts.append(f"QUOTA: {quota['alert_level']} ({quota['used']}/{quota['limit']} = {quota['used_pct']}%)")
@@ -457,11 +492,16 @@ def run_self_test() -> int:
     assert evaluate_quota(250, 37)["alert_level"] == "QUOTA_ALERT_85"
     q95 = evaluate_quota(250, 12)
     assert q95["alert_level"] == "QUOTA_CRITICAL_95"
+
+    # 10-11: Coverage-preserving guard (>=95% switches to 4 essential probes & never hides failures)
+    limit, reduced, mode = select_probe_plan(q95["alert_level"])
+    assert limit == ESSENTIAL_PROBE_LIMIT and reduced is True and mode == "ESSENTIAL_REDUCED_4_PROBES_NO_PASS2"
     assert not needs_confirmation_pass(p1, quota_level=q95["alert_level"])
+    assert decide_final_verdict(p1, None, pass2_skipped_for_quota=True) == ("OUTAGE_UNCONFIRMED_QUOTA_REDUCED", 4)
 
     print(
-        "SELF_TEST_PASS: 9/9 scenarios verified "
-        "(6 outage + QUOTA_WARN_70, QUOTA_ALERT_85, QUOTA_CRITICAL_95)"
+        "SELF_TEST_PASS: 11/11 scenarios verified "
+        "(6 outage + QUOTA_WARN_70/85/95 + essential 4-probe fallback + OUTAGE_UNCONFIRMED_QUOTA_REDUCED)"
     )
     return 0
 
@@ -475,7 +515,7 @@ def write_text_file(path: str, content: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ginga Cloud 24x7 Multi-ISP Availability Monitor (Read-Only)")
-    parser.add_argument("--self-test", action="store_true", help="Run 9 offline deterministic tests and exit")
+    parser.add_argument("--self-test", action="store_true", help="Run 11 offline deterministic tests and exit")
     parser.add_argument("--output", type=str, default="", help="Optional path to save sanitized JSON snapshot")
     parser.add_argument("--summary-md", type=str, default="", help="Optional path to save Markdown summary")
     parser.add_argument("--quota-flag", type=str, default="", help="Optional path to save quota alert level")
@@ -487,15 +527,19 @@ def main() -> int:
         return run_self_test()
 
     checked_at = utc_now_iso()
+    pre_quota = fetch_globalping_quota()
+    probe_limit, coverage_reduced, coverage_mode = select_probe_plan(pre_quota["alert_level"])
+
     if args.test_alert:
-        quota = fetch_globalping_quota()
         report: dict[str, Any] = {
             "monitor": "ginga_cloud_availability_alert",
             "checked_at_utc": checked_at,
             "verdict": "TEST_ALERT",
             "exit_code": 0,
+            "coverage_reduced": False,
+            "coverage_mode": "TEST_ALERT",
             "known_blackhole_asn": KNOWN_BLACKHOLE_ASN,
-            "quota": quota,
+            "quota": pre_quota,
             "pass1": {"level": "TEST_ALERT", "reasons": ["Controlled validation alert"], "targets": []},
             "pass2": None,
             "webhook_status": "not_triggered",
@@ -506,31 +550,40 @@ def main() -> int:
         if args.summary_md:
             write_text_file(args.summary_md, render_summary_markdown(report))
         if args.quota_flag:
-            write_text_file(args.quota_flag, quota["alert_level"])
-        print(f"VERDICT=TEST_ALERT EXIT_CODE=0 QUOTA={quota['alert_level']} WEBHOOK={report['webhook_status']}")
+            write_text_file(args.quota_flag, pre_quota["alert_level"])
+        print(f"VERDICT=TEST_ALERT EXIT_CODE=0 QUOTA={pre_quota['alert_level']} WEBHOOK={report['webhook_status']}")
         return 0
 
-    pass1_summaries = [run_globalping_http_measurement(t) for t in TARGETS]
+    pass1_summaries = [run_globalping_http_measurement(t, probe_limit=probe_limit) for t in TARGETS]
     pass1 = evaluate_pass(pass1_summaries)
     quota = fetch_globalping_quota()
 
     pass2 = None
-    if needs_confirmation_pass(pass1, quota_level=quota["alert_level"]):
-        print(
-            f"Pass 1 {pass1['level']} ({'; '.join(pass1['reasons'])}). "
-            f"Waiting {args.confirm_delay}s for Pass 2 confirmation..."
-        )
-        time.sleep(max(1, args.confirm_delay))
-        pass2_summaries = [run_globalping_http_measurement(t) for t in TARGETS]
-        pass2 = evaluate_pass(pass2_summaries)
-        quota = fetch_globalping_quota()
+    pass2_skipped_for_quota = False
+    if pass1["level"] in ("PARTIAL_CANDIDATE", "GENERAL_CANDIDATE"):
+        if needs_confirmation_pass(pass1, quota_level=quota["alert_level"]) and not coverage_reduced:
+            print(
+                f"Pass 1 {pass1['level']} ({'; '.join(pass1['reasons'])}). "
+                f"Waiting {args.confirm_delay}s for Pass 2 confirmation..."
+            )
+            time.sleep(max(1, args.confirm_delay))
+            pass2_summaries = [run_globalping_http_measurement(t, probe_limit=probe_limit) for t in TARGETS]
+            pass2 = evaluate_pass(pass2_summaries)
+            quota = fetch_globalping_quota()
+        else:
+            pass2_skipped_for_quota = True
+            coverage_reduced = True
+            if coverage_mode == "FULL_14_PROBES":
+                coverage_mode = "PASS2_SKIPPED_QUOTA_95"
 
-    verdict, exit_code = decide_final_verdict(pass1, pass2)
+    verdict, exit_code = decide_final_verdict(pass1, pass2, pass2_skipped_for_quota=pass2_skipped_for_quota)
     report = {
         "monitor": "ginga_cloud_availability_alert",
         "checked_at_utc": checked_at,
         "verdict": verdict,
         "exit_code": exit_code,
+        "coverage_reduced": coverage_reduced,
+        "coverage_mode": coverage_mode,
         "known_blackhole_asn": KNOWN_BLACKHOLE_ASN,
         "quota": quota,
         "pass1": pass1,
@@ -538,7 +591,11 @@ def main() -> int:
         "webhook_status": "not_triggered",
     }
 
-    if exit_code in (2, 3) or quota["alert_level"] in ("QUOTA_WARN_70", "QUOTA_ALERT_85", "QUOTA_CRITICAL_95"):
+    if (
+        exit_code in (2, 3, 4)
+        or coverage_reduced
+        or quota["alert_level"] in ("QUOTA_WARN_70", "QUOTA_ALERT_85", "QUOTA_CRITICAL_95")
+    ):
         report["webhook_status"] = post_optional_webhook(report)
 
     if args.output:
@@ -549,8 +606,9 @@ def main() -> int:
         write_text_file(args.quota_flag, quota["alert_level"])
 
     print(
-        f"VERDICT={verdict} EXIT_CODE={exit_code} QUOTA={quota['alert_level']} "
-        f"({quota['used']}/{quota['limit']} = {quota['used_pct']}%) CHECKED_AT={checked_at}"
+        f"VERDICT={verdict} EXIT_CODE={exit_code} MODE={coverage_mode} REDUCED={coverage_reduced} "
+        f"QUOTA={quota['alert_level']} ({quota['used']}/{quota['limit']} = {quota['used_pct']}%) "
+        f"CHECKED_AT={checked_at}"
     )
     for t in pass1["targets"]:
         print(
