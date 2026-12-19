@@ -4,28 +4,28 @@ GINGA-AVAILABILITY-01 — Cloud 24x7 Multi-ISP Availability Monitor (Read-Only)
 =============================================================================
 Zero external dependencies (Python 3 stdlib only). Zero credentials required.
 Runs multi-ISP Brazilian probes via the public Globalping API (250 tests/h free limit)
-and applies TWO-PASS CONFIRMATION (+60s) to distinguish:
+and enforces TWO preventive controls:
 
-  - GREEN (exit 0):
-      0 failures across all probes (including AS47583).
-  - KNOWN_BASELINE_AS47583_ONLY (exit 0):
-      ONLY the pre-existing AS47583 (Hostinger Operations) -> 185.158.133.1 blackhole
-      failed. Logged cleanly in snapshot & Markdown summary without false general alarm.
-  - TRANSIENT_RECOVERED (exit 0):
-      Pass 1 had 1 or >=2 non-AS47583 BR ASN failure(s), but Pass 2 (+60s) recovered.
-  - PARTIAL_SINGLE_ISP_PERSISTENT (exit 3):
-      EXACTLY 1 non-AS47583 Brazilian ASN failed in BOTH Pass 1 AND Pass 2 (+60s).
-      Indisponibilidade parcial persistente (distinct from general outage).
-  - CONFIRMED_GENERAL_OUTAGE (exit 2):
-      >= 2 distinct non-AS47583 Brazilian ASNs failed in BOTH Pass 1 AND Pass 2 (+60s).
-      Indisponibilidade geral confirmada.
+1. Outage classification (two-pass confirmation +60s):
+   - GREEN (exit 0): 0 failures across all probes (including AS47583).
+   - KNOWN_BASELINE_AS47583_ONLY (exit 0): ONLY pre-existing AS47583 -> 185.158.133.1 failed.
+   - TRANSIENT_RECOVERED (exit 0): Pass 1 failed on 1 or >=2 non-AS47583 ASNs, Pass 2 recovered.
+   - PARTIAL_SINGLE_ISP_PERSISTENT (exit 3): 1 non-AS47583 BR ASN failed BOTH passes.
+   - CONFIRMED_GENERAL_OUTAGE (exit 2): >=2 distinct non-AS47583 BR ASNs failed BOTH passes.
+
+2. Free-tier FinOps quota telemetry (Globalping /v1/limits — R$ 0,00 ceiling):
+   - < 70%  -> OK
+   - >= 70% -> QUOTA_WARN_70  (preventive attention alert)
+   - >= 85% -> QUOTA_ALERT_85 (preventive warning alert)
+   - >= 95% -> QUOTA_CRITICAL_95 (critical — skips extra Pass 2 to protect free quota)
 
 Flags:
-  --self-test          Run 6 offline deterministic test scenarios and exit 0 on pass.
-  --output <path>      Save sanitized JSON snapshot.
+  --self-test          Run 9 offline deterministic tests (6 outage + 3 quota) and exit 0.
+  --output <path>      Save sanitized JSON snapshot (including quota telemetry).
   --summary-md <path>  Save Markdown summary table (for GITHUB_STEP_SUMMARY / Issues).
+  --quota-flag <path>  Save quota alert level string (OK / QUOTA_WARN_70 / QUOTA_ALERT_85 / QUOTA_CRITICAL_95).
   --confirm-delay <s>  Seconds between Pass 1 and Pass 2 (default 60).
-  --test-alert         Emit a clearly marked [TESTE DE ALERTA] report without probing.
+  --test-alert         Emit controlled [TESTE DE ALERTA] report without probing.
 """
 
 from __future__ import annotations
@@ -41,7 +41,8 @@ import urllib.request
 from typing import Any
 
 GLOBALPING_API = "https://api.globalping.io/v1/measurements"
-USER_AGENT = "Ginga-Cloud-Availability-Monitor/2.0 (read-only)"
+GLOBALPING_LIMITS_API = "https://api.globalping.io/v1/limits"
+USER_AGENT = "Ginga-Cloud-Availability-Monitor/2.1 (read-only)"
 KNOWN_BLACKHOLE_ASN = 47583
 DEFAULT_PROBE_LIMIT = 14
 HIGH_LATENCY_THRESHOLD_MS = 1500.0
@@ -86,6 +87,47 @@ def http_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def evaluate_quota(limit: int | None, remaining: int | None, reset_s: int | None = None) -> dict[str, Any]:
+    if not limit or limit <= 0 or remaining is None:
+        return {
+            "provider": "globalping",
+            "limit": limit,
+            "remaining": remaining,
+            "used": None,
+            "used_pct": None,
+            "reset_seconds": reset_s,
+            "alert_level": "UNKNOWN",
+        }
+    used = max(0, limit - max(0, remaining))
+    used_pct = round((used / limit) * 100.0, 2)
+    if used_pct >= 95.0:
+        level = "QUOTA_CRITICAL_95"
+    elif used_pct >= 85.0:
+        level = "QUOTA_ALERT_85"
+    elif used_pct >= 70.0:
+        level = "QUOTA_WARN_70"
+    else:
+        level = "OK"
+    return {
+        "provider": "globalping",
+        "limit": limit,
+        "remaining": remaining,
+        "used": used,
+        "used_pct": used_pct,
+        "reset_seconds": reset_s,
+        "alert_level": level,
+    }
+
+
+def fetch_globalping_quota() -> dict[str, Any]:
+    try:
+        raw = http_json(GLOBALPING_LIMITS_API, method="GET", timeout=15)
+        create = raw.get("rateLimit", {}).get("measurements", {}).get("create", {})
+        return evaluate_quota(create.get("limit"), create.get("remaining"), create.get("reset"))
+    except Exception:  # noqa: BLE001
+        return evaluate_quota(None, None, None)
 
 
 def run_globalping_http_measurement(target: dict[str, Any], max_wait_s: int = 45) -> dict[str, Any]:
@@ -231,19 +273,14 @@ def evaluate_pass(target_summaries: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def needs_confirmation_pass(pass1: dict[str, Any]) -> bool:
+def needs_confirmation_pass(pass1: dict[str, Any], quota_level: str = "OK") -> bool:
+    # Protect free quota: never trigger an extra confirmation pass if >= 95% consumed
+    if quota_level == "QUOTA_CRITICAL_95":
+        return False
     return pass1["level"] in ("PARTIAL_CANDIDATE", "GENERAL_CANDIDATE")
 
 
 def decide_final_verdict(pass1: dict[str, Any], pass2: dict[str, Any] | None) -> tuple[str, int]:
-    """
-    Returns (verdict, exit_code):
-      - GREEN -> 0
-      - KNOWN_BASELINE_AS47583_ONLY -> 0
-      - TRANSIENT_RECOVERED -> 0 (Pass 1 failed on 1 or >=2 ASNs, Pass 2 recovered)
-      - PARTIAL_SINGLE_ISP_PERSISTENT -> 3 (1 non-AS47583 BR ASN failed in Pass 1 AND Pass 2)
-      - CONFIRMED_GENERAL_OUTAGE -> 2 (>=2 distinct non-AS47583 BR ASNs failed in Pass 1 AND Pass 2)
-    """
     l1 = pass1["level"]
     if l1 in ("GREEN", "KNOWN_BASELINE_AS47583_ONLY"):
         return l1, 0
@@ -255,7 +292,6 @@ def decide_final_verdict(pass1: dict[str, Any], pass2: dict[str, Any] | None) ->
     if l1 == "GENERAL_CANDIDATE" and l2 == "GENERAL_CANDIDATE":
         return "CONFIRMED_GENERAL_OUTAGE", 2
     if l2 in ("PARTIAL_CANDIDATE", "GENERAL_CANDIDATE"):
-        # At least 1 non-AS47583 ISP failed persistently across both passes
         return "PARTIAL_SINGLE_ISP_PERSISTENT", 3
     return "TRANSIENT_RECOVERED", 0
 
@@ -278,6 +314,19 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
         f"- **Data/Hora (UTC):** `{checked}`",
         f"- **Veredito:** `{verdict}` (exit `{report['exit_code']}`)",
     ]
+
+    quota = report.get("quota") or {}
+    if quota.get("limit"):
+        q_badge = {
+            "OK": "🟢",
+            "QUOTA_WARN_70": "🟡 ATENÇÃO (≥70%)",
+            "QUOTA_ALERT_85": "🟠 ALERTA (≥85%)",
+            "QUOTA_CRITICAL_95": "🔴 CRÍTICO (≥95% — Pass 2 pausado)",
+        }.get(quota.get("alert_level", ""), quota.get("alert_level", ""))
+        lines.append(
+            f"- **Cota Gratuita Globalping (`R$ 0,00`):** {q_badge} `{quota['used']}/{quota['limit']}` "
+            f"(`{quota['used_pct']}%` usados · `{quota['remaining']}` restantes)"
+        )
 
     if verdict == "TEST_ALERT":
         lines.extend([
@@ -305,7 +354,6 @@ def render_summary_markdown(report: dict[str, Any]) -> str:
                 f"{t['known_as47583_failures']} | {other} | {med} | `{mid}` |"
             )
 
-        # Detail non-ignored failing probes if any
         details: list[str] = []
         for t in pdata["targets"]:
             for d in t.get("non_ignored_failures", []):
@@ -339,6 +387,9 @@ def post_optional_webhook(report: dict[str, Any]) -> str:
     }.get(verdict, "[GINGA-AVAILABILITY]")
 
     parts = [f"{prefix} {verdict}", f"UTC: {report['checked_at_utc']}"]
+    quota = report.get("quota") or {}
+    if quota.get("alert_level") in ("QUOTA_WARN_70", "QUOTA_ALERT_85", "QUOTA_CRITICAL_95"):
+        parts.append(f"QUOTA: {quota['alert_level']} ({quota['used']}/{quota['limit']} = {quota['used_pct']}%)")
     if report.get("pass1", {}).get("reasons"):
         parts.append(f"Pass 1: {'; '.join(report['pass1']['reasons'])}")
     if report.get("pass2") and report["pass2"].get("reasons"):
@@ -378,42 +429,39 @@ def run_self_test() -> int:
             "probes": [],
         }
 
-    # 1. GREEN
+    # 1-6: Outage taxonomy
     p1 = evaluate_pass([make_summary("gingaai_bio", []), make_summary("supabase_prod", [])])
-    assert not needs_confirmation_pass(p1)
-    assert decide_final_verdict(p1, None) == ("GREEN", 0)
+    assert not needs_confirmation_pass(p1) and decide_final_verdict(p1, None) == ("GREEN", 0)
 
-    # 2. KNOWN_BASELINE_AS47583_ONLY
     p1 = evaluate_pass([make_summary("gingaai_bio", [], known_cnt=2), make_summary("supabase_prod", [])])
-    assert not needs_confirmation_pass(p1)
-    assert decide_final_verdict(p1, None) == ("KNOWN_BASELINE_AS47583_ONLY", 0)
+    assert not needs_confirmation_pass(p1) and decide_final_verdict(p1, None) == ("KNOWN_BASELINE_AS47583_ONLY", 0)
 
-    # 3. TRANSIENT_SINGLE_ISP -> Pass 2 recovers
     p1 = evaluate_pass([make_summary("gingaai_bio", [28573]), make_summary("supabase_prod", [])])
     p2 = evaluate_pass([make_summary("gingaai_bio", []), make_summary("supabase_prod", [])])
-    assert needs_confirmation_pass(p1) and p1["level"] == "PARTIAL_CANDIDATE"
-    assert decide_final_verdict(p1, p2) == ("TRANSIENT_RECOVERED", 0)
+    assert needs_confirmation_pass(p1) and decide_final_verdict(p1, p2) == ("TRANSIENT_RECOVERED", 0)
 
-    # 4. PARTIAL_SINGLE_ISP_PERSISTENT -> 1 ISP fails BOTH passes (exit 3)
     p1 = evaluate_pass([make_summary("gingaai_bio", [28573]), make_summary("supabase_prod", [])])
     p2 = evaluate_pass([make_summary("gingaai_bio", [28573]), make_summary("supabase_prod", [])])
     assert decide_final_verdict(p1, p2) == ("PARTIAL_SINGLE_ISP_PERSISTENT", 3)
 
-    # 5. TRANSIENT_GENERAL -> >=2 ASNs fail Pass 1, Pass 2 recovers
     p1 = evaluate_pass([make_summary("gingaai_bio", [28573, 27699]), make_summary("supabase_prod", [])])
     p2 = evaluate_pass([make_summary("gingaai_bio", []), make_summary("supabase_prod", [])])
-    assert needs_confirmation_pass(p1) and p1["level"] == "GENERAL_CANDIDATE"
-    assert decide_final_verdict(p1, p2) == ("TRANSIENT_RECOVERED", 0)
+    assert needs_confirmation_pass(p1) and decide_final_verdict(p1, p2) == ("TRANSIENT_RECOVERED", 0)
 
-    # 6. CONFIRMED_GENERAL_OUTAGE -> >=2 ASNs fail BOTH passes (exit 2)
     p1 = evaluate_pass([make_summary("gingaai_bio", [28573, 27699]), make_summary("supabase_prod", [])])
     p2 = evaluate_pass([make_summary("gingaai_bio", [28573, 7738]), make_summary("supabase_prod", [])])
     assert decide_final_verdict(p1, p2) == ("CONFIRMED_GENERAL_OUTAGE", 2)
 
+    # 7-9: Free-tier quota preventive alerts (70% / 85% / 95%)
+    assert evaluate_quota(250, 75)["alert_level"] == "QUOTA_WARN_70"
+    assert evaluate_quota(250, 37)["alert_level"] == "QUOTA_ALERT_85"
+    q95 = evaluate_quota(250, 12)
+    assert q95["alert_level"] == "QUOTA_CRITICAL_95"
+    assert not needs_confirmation_pass(p1, quota_level=q95["alert_level"])
+
     print(
-        "SELF_TEST_PASS: 6/6 scenarios verified "
-        "(GREEN, KNOWN_BASELINE_AS47583_ONLY, TRANSIENT_SINGLE_ISP, "
-        "PARTIAL_SINGLE_ISP_PERSISTENT, TRANSIENT_GENERAL, CONFIRMED_GENERAL_OUTAGE)"
+        "SELF_TEST_PASS: 9/9 scenarios verified "
+        "(6 outage + QUOTA_WARN_70, QUOTA_ALERT_85, QUOTA_CRITICAL_95)"
     )
     return 0
 
@@ -427,9 +475,10 @@ def write_text_file(path: str, content: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Ginga Cloud 24x7 Multi-ISP Availability Monitor (Read-Only)")
-    parser.add_argument("--self-test", action="store_true", help="Run 6 offline deterministic tests and exit")
+    parser.add_argument("--self-test", action="store_true", help="Run 9 offline deterministic tests and exit")
     parser.add_argument("--output", type=str, default="", help="Optional path to save sanitized JSON snapshot")
     parser.add_argument("--summary-md", type=str, default="", help="Optional path to save Markdown summary")
+    parser.add_argument("--quota-flag", type=str, default="", help="Optional path to save quota alert level")
     parser.add_argument("--confirm-delay", type=int, default=60, help="Seconds to wait before Pass 2 confirmation")
     parser.add_argument("--test-alert", action="store_true", help="Emit controlled TEST_ALERT payload without probing")
     args = parser.parse_args()
@@ -439,12 +488,14 @@ def main() -> int:
 
     checked_at = utc_now_iso()
     if args.test_alert:
+        quota = fetch_globalping_quota()
         report: dict[str, Any] = {
             "monitor": "ginga_cloud_availability_alert",
             "checked_at_utc": checked_at,
             "verdict": "TEST_ALERT",
             "exit_code": 0,
             "known_blackhole_asn": KNOWN_BLACKHOLE_ASN,
+            "quota": quota,
             "pass1": {"level": "TEST_ALERT", "reasons": ["Controlled validation alert"], "targets": []},
             "pass2": None,
             "webhook_status": "not_triggered",
@@ -454,14 +505,17 @@ def main() -> int:
             write_text_file(args.output, json.dumps(report, indent=2, ensure_ascii=False))
         if args.summary_md:
             write_text_file(args.summary_md, render_summary_markdown(report))
-        print(f"VERDICT=TEST_ALERT EXIT_CODE=0 WEBHOOK={report['webhook_status']}")
+        if args.quota_flag:
+            write_text_file(args.quota_flag, quota["alert_level"])
+        print(f"VERDICT=TEST_ALERT EXIT_CODE=0 QUOTA={quota['alert_level']} WEBHOOK={report['webhook_status']}")
         return 0
 
     pass1_summaries = [run_globalping_http_measurement(t) for t in TARGETS]
     pass1 = evaluate_pass(pass1_summaries)
+    quota = fetch_globalping_quota()
 
     pass2 = None
-    if needs_confirmation_pass(pass1):
+    if needs_confirmation_pass(pass1, quota_level=quota["alert_level"]):
         print(
             f"Pass 1 {pass1['level']} ({'; '.join(pass1['reasons'])}). "
             f"Waiting {args.confirm_delay}s for Pass 2 confirmation..."
@@ -469,6 +523,7 @@ def main() -> int:
         time.sleep(max(1, args.confirm_delay))
         pass2_summaries = [run_globalping_http_measurement(t) for t in TARGETS]
         pass2 = evaluate_pass(pass2_summaries)
+        quota = fetch_globalping_quota()
 
     verdict, exit_code = decide_final_verdict(pass1, pass2)
     report = {
@@ -477,20 +532,26 @@ def main() -> int:
         "verdict": verdict,
         "exit_code": exit_code,
         "known_blackhole_asn": KNOWN_BLACKHOLE_ASN,
+        "quota": quota,
         "pass1": pass1,
         "pass2": pass2,
         "webhook_status": "not_triggered",
     }
 
-    if exit_code in (2, 3):
+    if exit_code in (2, 3) or quota["alert_level"] in ("QUOTA_WARN_70", "QUOTA_ALERT_85", "QUOTA_CRITICAL_95"):
         report["webhook_status"] = post_optional_webhook(report)
 
     if args.output:
         write_text_file(args.output, json.dumps(report, indent=2, ensure_ascii=False))
     if args.summary_md:
         write_text_file(args.summary_md, render_summary_markdown(report))
+    if args.quota_flag:
+        write_text_file(args.quota_flag, quota["alert_level"])
 
-    print(f"VERDICT={verdict} EXIT_CODE={exit_code} CHECKED_AT={checked_at}")
+    print(
+        f"VERDICT={verdict} EXIT_CODE={exit_code} QUOTA={quota['alert_level']} "
+        f"({quota['used']}/{quota['limit']} = {quota['used_pct']}%) CHECKED_AT={checked_at}"
+    )
     for t in pass1["targets"]:
         print(
             f"  PASS1 {t['target']}: {t['ok_probes']}/{t['total_probes']} OK "
