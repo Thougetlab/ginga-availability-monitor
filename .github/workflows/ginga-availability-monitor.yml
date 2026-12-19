@@ -1,0 +1,168 @@
+# GINGA-AVAILABILITY-01 — Cloud 24x7 Multi-ISP Monitor (Zero-Cost)
+# -----------------------------------------------------------------
+# Repositório ISOLADO de monitoramento (NÃO colocar em ginga-r03410c).
+# Custo: R$ 0,00 (Actions público + Globalping grátis: 28 testes/h de 250/h).
+# Diferencia automaticamente:
+#   - exit 0 (GREEN / KNOWN_BASELINE_AS47583_ONLY / TRANSIENT_RECOVERED): fecha Issues abertas
+#   - exit 3 (PARTIAL_SINGLE_ISP_PERSISTENT): abre/atualiza Issue label `indisponibilidade-parcial`
+#   - exit 2 (CONFIRMED_GENERAL_OUTAGE): abre/atualiza Issue label `indisponibilidade-geral` + falha o job
+
+name: Ginga Multi-ISP Availability Monitor (BR)
+
+on:
+  schedule:
+    # Estacionário: 1x/hora (28 testes/h de 250/h gratuitos)
+    # Vigília de migração opcional: '*/30 * * * *' (56 testes/h)
+    - cron: '0 * * * *'
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: 'Executar disparo controlado [TESTE DE ALERTA] (sem incidente real)'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: ginga-availability-monitor
+  cancel-in-progress: false
+
+jobs:
+  probe-br:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout isolated monitor repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run read-only multi-ISP probe (2-pass confirmation +60s)
+        id: probe
+        env:
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+          TEST_ALERT: ${{ inputs.test_alert }}
+        run: |
+          STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+          mkdir -p snapshots
+          set +e
+          if [ "$TEST_ALERT" = "true" ]; then
+            python3 ginga_cloud_availability_alert.py \
+              --test-alert \
+              --output "snapshots/test_alert_${STAMP}.json" \
+              --summary-md summary.md
+          else
+            python3 ginga_cloud_availability_alert.py \
+              --confirm-delay 60 \
+              --output "snapshots/snapshot_${STAMP}.json" \
+              --summary-md summary.md
+          fi
+          CODE=$?
+          set -e
+          echo "exit_code=${CODE}" >> "$GITHUB_OUTPUT"
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Manage deduplicated alert Issues (Partial vs General vs Recovery)
+        uses: actions/github-script@v7
+        env:
+          PROBE_EXIT_CODE: ${{ steps.probe.outputs.exit_code }}
+          TEST_ALERT: ${{ inputs.test_alert }}
+        with:
+          script: |
+            const fs = require('fs');
+            const summary = fs.existsSync('summary.md') ? fs.readFileSync('summary.md', 'utf8') : 'Sem resumo gerado.';
+            const code = parseInt(process.env.PROBE_EXIT_CODE || '0', 10);
+            const isTest = process.env.TEST_ALERT === 'true';
+            const { owner, repo } = context.repo;
+
+            async function ensureLabel(name, color, description) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch {
+                await github.rest.issues.createLabel({ owner, repo, name, color, description });
+              }
+            }
+
+            if (isTest) {
+              await ensureLabel('teste-alerta', '6f42c1', 'Validação controlada do canal de alertas');
+              const created = await github.rest.issues.create({
+                owner,
+                repo,
+                title: '[TESTE DE ALERTA — NÃO É INCIDENTE REAL] GINGA-AVAILABILITY-01',
+                body: summary,
+                labels: ['teste-alerta'],
+              });
+              await github.rest.issues.createComment({
+                owner,
+                repo,
+                issue_number: created.data.number,
+                body: 'Validação concluída. Fechando automaticamente esta Issue de teste.',
+              });
+              await github.rest.issues.update({ owner, repo, issue_number: created.data.number, state: 'closed' });
+              return;
+            }
+
+            async function openOrComment(label, color, desc, title) {
+              await ensureLabel(label, color, desc);
+              const existing = await github.rest.issues.listForRepo({
+                owner, repo, state: 'open', labels: label, per_page: 5,
+              });
+              if (existing.data.length > 0) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: existing.data[0].number, body: summary,
+                });
+              } else {
+                await github.rest.issues.create({ owner, repo, title, body: summary, labels: [label] });
+              }
+            }
+
+            if (code === 3) {
+              await openOrComment(
+                'indisponibilidade-parcial',
+                'fb8500',
+                'Falha persistente em 1 operadora brasileira (excluindo baseline AS47583)',
+                '[PARCIAL] Indisponibilidade persistente em 1 operadora BR — gingaai.bio / Supabase'
+              );
+            } else if (code === 2) {
+              await openOrComment(
+                'indisponibilidade-geral',
+                'd90429',
+                'Falha confirmada em >=2 operadoras brasileiras distintas',
+                '[GERAL] Indisponibilidade confirmada em >=2 operadoras BR — gingaai.bio / Supabase'
+              );
+            } else {
+              // Recovery check: close any previously open partial or general alert Issues
+              for (const label of ['indisponibilidade-parcial', 'indisponibilidade-geral']) {
+                const openIssues = await github.rest.issues.listForRepo({
+                  owner, repo, state: 'open', labels: label, per_page: 5,
+                });
+                for (const iss of openIssues.data) {
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number: iss.number,
+                    body: `✅ **Recuperação confirmada.**\n\n${summary}`,
+                  });
+                  await github.rest.issues.update({ owner, repo, issue_number: iss.number, state: 'closed' });
+                }
+              }
+            }
+
+      - name: Retain sanitized JSON snapshot (30 days)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ginga-availability-snapshot-${{ github.run_id }}
+          path: snapshots/*.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Fail workflow only on confirmed general outage
+        if: steps.probe.outputs.exit_code == '2'
+        run: |
+          echo "CONFIRMED_GENERAL_OUTAGE detected across >=2 Brazilian ISPs."
+          exit 2
